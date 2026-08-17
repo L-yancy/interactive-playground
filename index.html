@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D 粒子星球与手势交互</title>
+    <style>
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+        body {
+            overflow: hidden;
+            background-color: #000;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+        #webgl-container {
+            width: 100vw;
+            height: 100vh;
+            position: absolute;
+            top: 0;
+            left: 0;
+            z-index: 1;
+        }
+        /* 隐藏摄像头原生画面，仅用于 MediaPipe 计算 */
+        #webcam {
+            display: none;
+        }
+        #ui-overlay {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            z-index: 10;
+            color: #fff;
+            background: rgba(0, 0, 0, 0.6);
+            padding: 15px 20px;
+            border-radius: 10px;
+            backdrop-filter: blur(5px);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            pointer-events: none;
+        }
+        #ui-overlay h1 {
+            font-size: 1.2rem;
+            margin-bottom: 8px;
+            color: #4facfe;
+        }
+        #ui-overlay ul {
+            list-style: none;
+            font-size: 0.85rem;
+            line-height: 1.6;
+            color: #ccc;
+        }
+        #status {
+            margin-top: 8px;
+            font-weight: bold;
+            color: #00ffcc;
+        }
+    </style>
+
+    <!-- 引入 Three.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <!-- 引入 MediaPipe 依赖 (标准 CDN 全局变量引入方式) -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <div id="ui-overlay">
+        <!-- <h1>手势控制粒子系统</h1>
+        <ul>
+            <li>旋转手掌：同步旋转视角</li>
+            <li>握拳(0指)并拉远：加速拉远视角（先慢后快）</li>
+            <li>张手(5指)并靠近：快速靠近视角（先快后慢）</li>
+            <li>数字手势 1：变幻为玫瑰花</li>
+            <li>数字手势 2：变幻为跳动的爱心</li>
+            <li>数字手势 3：变幻为 Hello, World</li>
+            <li>其他/自然手势：恢复蓝色星球状态</li>
+        </ul> -->
+        <div id="status">系统初始化中，请允许摄像头权限...</div>
+    </div>
+
+    <video id="webcam" playsinline></video>
+    <div id="webgl-container"></div>
+
+    <script>
+        // ==========================================
+        // 1. 常量与全局变量初始化
+        // ==========================================
+        const PARTICLE_COUNT = 12000;
+        const MIN_CAMERA_DIST = 12;
+        const MAX_CAMERA_DIST = 60;
+        
+        let scene, camera, renderer;
+        let particleSystem, particleGeometry, particleMaterial;
+        
+        // 位置数组：当前渲染位置、目标位置、各种形态的位置库
+        let currentPositions;
+        let targetPositions;
+        const shapes = {
+            planet: new Float32Array(PARTICLE_COUNT * 3),
+            rose: new Float32Array(PARTICLE_COUNT * 3),
+            heart: new Float32Array(PARTICLE_COUNT * 3),
+            text: new Float32Array(PARTICLE_COUNT * 3)
+        };
+        const particleColors = new Float32Array(PARTICLE_COUNT * 3);
+        const targetColors = new Float32Array(PARTICLE_COUNT * 3);
+
+        // 相机控制参数
+        let cameraRadius = 30;
+        let targetCameraRadius = 30;
+        let cameraAngle = 0;
+        let targetCameraAngle = 0;
+        
+        // 手势相关状态记录
+        let prevHandSize = null;
+        let currentShapeMode = 'planet';
+
+        // ==========================================
+        // 2. 创建发光粒子纹理
+        // ==========================================
+        function createParticleTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 64;
+            canvas.height = 64;
+            const ctx = canvas.getContext('2d');
+            
+            const gradient = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+            gradient.addColorStop(0, 'rgba(255, 255, 255, 1)');
+            gradient.addColorStop(0.2, 'rgba(200, 230, 255, 0.8)');
+            gradient.addColorStop(0.5, 'rgba(30, 144, 255, 0.4)');
+            gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+            
+            ctx.fillStyle = gradient;
+            ctx.fillRect(0, 0, 64, 64);
+            
+            const texture = new THREE.CanvasTexture(canvas);
+            return texture;
+        }
+
+        // ==========================================
+        // 3. 粒子形状生成算法
+        // ==========================================
+        function generateShapes() {
+            // A. 生成星球与两层光环
+            const planetCount = Math.floor(PARTICLE_COUNT * 0.7);
+            const ring1Count = Math.floor(PARTICLE_COUNT * 0.15);
+            
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const i3 = i * 3;
+                if (i < planetCount) {
+                    // 星球：表面聚集度更高 (高斯/幂次分布)
+                    const u = Math.random();
+                    const v = Math.random();
+                    const theta = u * 2.0 * Math.PI;
+                    const phi = Math.acos(2.0 * v - 1.0);
+                    // 使得粒子集中在 r = 7 附近
+                    const r = 7.0 * (0.85 + 0.15 * Math.pow(Math.random(), 3)); 
+
+                    shapes.planet[i3] = r * Math.sin(phi) * Math.cos(theta);
+                    shapes.planet[i3+1] = r * Math.sin(phi) * Math.sin(theta);
+                    shapes.planet[i3+2] = r * Math.cos(phi);
+
+                    // 蓝色调 (发亮)
+                    particleColors[i3] = 0.1 + Math.random() * 0.2;
+                    particleColors[i3+1] = 0.5 + Math.random() * 0.5;
+                    particleColors[i3+2] = 1.0;
+                } else if (i < planetCount + ring1Count) {
+                    // 内光环 (白色)
+                    const theta = Math.random() * Math.PI * 2;
+                    const r = 9.5 + Math.random() * 2.5;
+                    shapes.planet[i3] = r * Math.cos(theta);
+                    shapes.planet[i3+1] = (Math.random() - 0.5) * 0.3;
+                    shapes.planet[i3+2] = r * Math.sin(theta);
+
+                    particleColors[i3] = 0.9; particleColors[i3+1] = 0.95; particleColors[i3+2] = 1.0;
+                } else {
+                    // 外光环 (白色倾斜)
+                    const theta = Math.random() * Math.PI * 2;
+                    const r = 13.0 + Math.random() * 3.5;
+                    const x = r * Math.cos(theta);
+                    const y = (Math.random() - 0.5) * 0.4;
+                    const z = r * Math.sin(theta);
+
+                    // 倾斜 30 度
+                    const tilt = Math.PI / 6;
+                    shapes.planet[i3] = x;
+                    shapes.planet[i3+1] = y * Math.cos(tilt) - z * Math.sin(tilt);
+                    shapes.planet[i3+2] = y * Math.sin(tilt) + z * Math.cos(tilt);
+
+                    particleColors[i3] = 0.8; particleColors[i3+1] = 0.9; particleColors[i3+2] = 1.0;
+                }
+            }
+
+            // B. 生成 3D 玫瑰花形状
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const i3 = i * 3;
+                const phi = Math.random() * Math.PI * 2;
+                const theta = Math.random() * Math.PI;
+                // 极坐标玫瑰公式简化 3D 变形
+                const r = 8 * Math.sin(4 * phi) * Math.sin(theta);
+                shapes.rose[i3] = r * Math.sin(theta) * Math.cos(phi);
+                shapes.rose[i3+1] = r * Math.cos(theta) + Math.sin(phi * 2) * 2;
+                shapes.rose[i3+2] = r * Math.sin(theta) * Math.sin(phi);
+            }
+
+            // C. 生成 3D 爱心形状
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const i3 = i * 3;
+                const t = Math.random() * Math.PI * 2;
+                const u = (Math.random() - 0.5) * Math.PI;
+                // 心形隐式方程近似采样
+                const x = 16 * Math.pow(Math.sin(t), 3) * Math.cos(u);
+                const y = (13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t)) * Math.cos(u);
+                const z = 6 * Math.sin(u) * Math.sin(t);
+                
+                const scale = 0.45;
+                shapes.heart[i3] = x * scale;
+                shapes.heart[i3+1] = y * scale;
+                shapes.heart[i3+2] = z * scale;
+            }
+
+            // D. 生成 "Hello, world" 文字形状
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            canvas.width = 1024;
+            canvas.height = 256;
+            ctx.fillStyle = '#000000';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.fillStyle = '#ffffff';
+            ctx.font = 'Bold 90px Arial';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText('Hello, world', canvas.width / 2, canvas.height / 2);
+
+            const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+            const validPixels = [];
+            for (let y = 0; y < canvas.height; y += 3) {
+                for (let x = 0; x < canvas.width; x += 3) {
+                    const alpha = imgData.data[(y * canvas.width + x) * 4];
+                    if (alpha > 128) {
+                        validPixels.push({
+                            x: (x - canvas.width / 2) * 0.04,
+                            y: -(y - canvas.height / 2) * 0.04
+                        });
+                    }
+                }
+            }
+
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const i3 = i * 3;
+                const pt = validPixels[i % validPixels.length];
+                shapes.text[i3] = pt.x + (Math.random() - 0.5) * 0.2;
+                shapes.text[i3+1] = pt.y + (Math.random() - 0.5) * 0.2;
+                shapes.text[i3+2] = (Math.random() - 0.5) * 1.5; // 轻微厚度
+            }
+        }
+
+        // ==========================================
+        // 4. Three.js 初始化
+        // ==========================================
+        function initThree() {
+            const container = document.getElementById('webgl-container');
+            
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x000511, 0.015);
+
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.set(0, 0, cameraRadius);
+            camera.lookAt(0, 0, 0);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            container.appendChild(renderer.domElement);
+
+            generateShapes();
+
+            // 构建 BufferGeometry
+            particleGeometry = new THREE.BufferGeometry();
+            currentPositions = new Float32Array(shapes.planet);
+            targetPositions = shapes.planet;
+            
+            // 复制颜色
+            for(let i=0; i<particleColors.length; i++) targetColors[i] = particleColors[i];
+
+            particleGeometry.setAttribute('position', new THREE.BufferAttribute(currentPositions, 3));
+            particleGeometry.setAttribute('color', new THREE.BufferAttribute(particleColors, 3));
+
+            // 点材质 (变大变亮)
+            particleMaterial = new THREE.PointsMaterial({
+                size: 0.85,
+                map: createParticleTexture(),
+                transparent: true,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false,
+                vertexColors: true
+            });
+
+            particleSystem = new THREE.Points(particleGeometry, particleMaterial);
+            scene.add(particleSystem);
+
+            window.addEventListener('resize', onWindowResize);
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        // ==========================================
+        // 5. MediaPipe 手势识别逻辑
+        // ==========================================
+        function initMediaPipe() {
+            const videoElement = document.getElementById('webcam');
+            const statusEl = document.getElementById('status');
+
+            // 检查全局变量 Hands (常规 CDN 全局引入)
+            if (typeof Hands === 'undefined' || typeof Camera === 'undefined') {
+                statusEl.innerText = '错误: MediaPipe 库未成功加载。';
+                statusEl.style.color = '#ff4444';
+                return;
+            }
+
+            const hands = new Hands({
+                locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+            });
+
+            hands.setOptions({
+                maxNumHands: 1,
+                modelComplexity: 1,
+                minDetectionConfidence: 0.6,
+                minTrackingConfidence: 0.6
+            });
+
+            hands.onResults(onHandResults);
+
+            const cameraUtils = new Camera(videoElement, {
+                onFrame: async () => {
+                    await hands.send({ image: videoElement });
+                },
+                width: 640,
+                height: 480
+            });
+
+            cameraUtils.start()
+                .then(() => {
+                    statusEl.innerText = '手势识别已就绪，请在镜头前展示手势';
+                })
+                .catch(err => {
+                    statusEl.innerText = '无法打开摄像头: ' + err.message;
+                    statusEl.style.color = '#ff4444';
+                });
+        }
+
+        // 判断手指伸展状态
+        function countExtendedFingers(landmarks) {
+            let count = 0;
+            // 大拇指
+            const isThumbExtended = landmarks[4].x < landmarks[3].x; // 简化判定
+            if (Math.hypot(landmarks[4].x - landmarks[17].x, landmarks[4].y - landmarks[17].y) > 0.3) count++;
+            
+            // 食指、中指、无名指、小指
+            const tips = [8, 12, 16, 20];
+            const pips = [6, 10, 14, 18];
+
+            for (let i = 0; i < 4; i++) {
+                if (landmarks[tips[i]].y < landmarks[pips[i]].y) {
+                    count++;
+                }
+            }
+            return count;
+        }
+
+        function onHandResults(results) {
+            if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+                prevHandSize = null;
+                return;
+            }
+
+            const landmarks = results.multiHandLandmarks[0];
+
+            // A. 计算手部角度 ( wrist [0] 到 middle_finger_mcp [9] )
+            const wrist = landmarks[0];
+            const middleMcp = landmarks[9];
+            const angle = Math.atan2(middleMcp.y - wrist.y, middleMcp.x - wrist.x);
+            targetCameraAngle = angle * 2.0; // 放大旋转比例
+
+            // B. 手势识别控制形态
+            const fingerCount = countExtendedFingers(landmarks);
+
+            if (fingerCount === 1) {
+                switchShape('rose');
+            } else if (fingerCount === 2) {
+                switchShape('heart');
+            } else if (fingerCount === 3) {
+                switchShape('text');
+            } else {
+                switchShape('planet');
+            }
+
+            // C. 缩放控制 (基于手掌占画面大小与手势)
+            const handSize = Math.hypot(landmarks[0].x - landmarks[9].x, landmarks[0].y - landmarks[9].y);
+            
+            if (prevHandSize !== null) {
+                const deltaSize = handSize - prevHandSize;
+
+                // 握拳(0-1个手指) 并 拉远(handSize变小) -> 先慢后快远离
+                if (fingerCount <= 1 && deltaSize < -0.002) {
+                    const factor = Math.pow(Math.abs(deltaSize) * 30, 2); // Ease-In
+                    targetCameraRadius += factor * 8.0;
+                }
+                // 张手(5个手指) 并 靠近(handSize变大) -> 先快后慢靠近
+                else if (fingerCount >= 4 && deltaSize > 0.002) {
+                    const factor = Math.sqrt(deltaSize * 20); // Ease-Out
+                    targetCameraRadius -= factor * 10.0;
+                }
+            }
+
+            // 限制相机范围
+            targetCameraRadius = Math.max(MIN_CAMERA_DIST, Math.min(MAX_CAMERA_DIST, targetCameraRadius));
+            prevHandSize = handSize;
+        }
+
+        function switchShape(mode) {
+            if (currentShapeMode === mode) return;
+            currentShapeMode = mode;
+            targetPositions = shapes[mode];
+
+            // 调整颜色目标
+            const colorAttr = particleGeometry.attributes.color;
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const i3 = i * 3;
+                if (mode === 'planet') {
+                    targetColors[i3] = particleColors[i3];
+                    targetColors[i3+1] = particleColors[i3+1];
+                    targetColors[i3+2] = particleColors[i3+2];
+                } else if (mode === 'rose') {
+                    targetColors[i3] = 1.0; targetColors[i3+1] = 0.2; targetColors[i3+2] = 0.4;
+                } else if (mode === 'heart') {
+                    targetColors[i3] = 1.0; targetColors[i3+1] = 0.05; targetColors[i3+2] = 0.2;
+                } else if (mode === 'text') {
+                    targetColors[i3] = 0.0; targetColors[i3+1] = 0.9; targetColors[i3+2] = 1.0;
+                }
+            }
+        }
+
+        // ==========================================
+        // 6. 渲染循环与动画
+        // ==========================================
+        let clock = new THREE.Clock();
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            const elapsedTime = clock.getElapsedTime();
+
+            // A. 平滑更新相机位置 (围绕中心旋转)
+            cameraAngle += (targetCameraAngle - cameraAngle) * 0.05;
+            cameraRadius += (targetCameraRadius - cameraRadius) * 0.08;
+
+            camera.position.x = Math.sin(cameraAngle) * cameraRadius;
+            camera.position.z = Math.cos(cameraAngle) * cameraRadius;
+            camera.position.y = (cameraRadius - 30) * 0.3; // 深度感微调
+            camera.lookAt(0, 0, 0); // 始终指向原点中心
+
+            // B. 粒子位置与颜色平滑插值 (Morphing)
+            const posAttr = particleGeometry.attributes.position;
+            const colorAttr = particleGeometry.attributes.color;
+            const posArr = posAttr.array;
+            const colArr = colorAttr.array;
+
+            const lerpSpeed = 0.04;
+
+            // 如果是爱心形态，加上跳动效果 (Beating Effect)
+            const scaleHeart = currentShapeMode === 'heart' ? (1 + 0.15 * Math.sin(elapsedTime * 6)) : 1.0;
+
+            for (let i = 0; i < PARTICLE_COUNT * 3; i += 3) {
+                let tx = targetPositions[i];
+                let ty = targetPositions[i+1];
+                let tz = targetPositions[i+2];
+
+                if (currentShapeMode === 'heart') {
+                    tx *= scaleHeart;
+                    ty *= scaleHeart;
+                    tz *= scaleHeart;
+                }
+
+                // 缓动插值
+                posArr[i] += (tx - posArr[i]) * lerpSpeed;
+                posArr[i+1] += (ty - posArr[i+1]) * lerpSpeed;
+                posArr[i+2] += (tz - posArr[i+2]) * lerpSpeed;
+
+                colArr[i] += (targetColors[i] - colArr[i]) * lerpSpeed;
+                colArr[i+1] += (targetColors[i+1] - colArr[i+1]) * lerpSpeed;
+                colArr[i+2] += (targetColors[i+2] - colArr[i+2]) * lerpSpeed;
+            }
+
+            // 星球自转效果
+            if (currentShapeMode === 'planet') {
+                particleSystem.rotation.y = elapsedTime * 0.05;
+            } else {
+                particleSystem.rotation.y = 0;
+            }
+
+            posAttr.needsUpdate = true;
+            colorAttr.needsUpdate = true;
+
+            renderer.render(scene, camera);
+        }
+
+        // ==========================================
+        // 7. 启动
+        // ==========================================
+        window.addEventListener('DOMContentLoaded', () => {
+            initThree();
+            animate();
+            initMediaPipe();
+        });
+    </script>
+</body>
+</html>
